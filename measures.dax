@@ -1,0 +1,133 @@
+// ============================================================
+// measures.dax
+// DAX measures for the Collections & Credit-Risk MI dashboard.
+//
+// Model relationships assumed:
+//   dim_date[snapshot_date]   1 --- *  fact_arrears[snapshot_date]
+//   dim_account[account_id]   1 --- *  fact_arrears[account_id]
+//
+// Paste these into Power BI Desktop (Modeling > New measure), one at a time,
+// or via Tabular Editor. Comments explain intent for reviewers.
+// ============================================================
+
+
+// ----- Base measures -------------------------------------------------
+
+Total Book Balance =
+SUM ( fact_arrears[balance] )
+
+Account Count =
+DISTINCTCOUNT ( fact_arrears[account_id] )
+
+Accounts in Arrears =
+CALCULATE ( [Account Count], fact_arrears[in_arrears] = 1 )
+
+Arrears Rate % =
+DIVIDE ( [Accounts in Arrears], [Account Count] )
+
+Balance in Arrears =
+CALCULATE ( [Total Book Balance], fact_arrears[in_arrears] = 1 )
+
+% Balance in Arrears =
+DIVIDE ( [Balance in Arrears], [Total Book Balance] )
+
+
+// ----- DPD bucket measures -------------------------------------------
+
+Default Balance =                         // 90+ DPD
+CALCULATE ( [Total Book Balance], fact_arrears[bucket_order] = 4 )
+
+Default Rate % =
+DIVIDE ( [Default Balance], [Total Book Balance] )
+
+% Balance by Bucket =                      // use on a chart sliced by dpd_bucket
+DIVIDE (
+    [Total Book Balance],
+    CALCULATE ( [Total Book Balance], ALLEXCEPT ( dim_date, dim_date[snapshot_date] ) )
+)
+
+
+// ----- IFRS 9 staging -------------------------------------------------
+
+Stage 3 Balance =
+CALCULATE ( [Total Book Balance], fact_arrears[ifrs9_stage] = "Stage 3" )
+
+Stage 3 Coverage % =
+DIVIDE ( [Stage 3 Balance], [Total Book Balance] )
+
+
+// ----- Transition measures (the advanced part) -----------------------
+// These compare each account's bucket in the current snapshot month with
+// its bucket in the prior month, using set logic over account-id tables.
+
+// Cure Rate: share of accounts delinquent last month that are Current this month.
+Cure Rate % =
+VAR CurMonth = MAX ( dim_date[snapshot_date] )
+VAR PrevMonth = EDATE ( CurMonth, -1 )
+VAR DelinquentPrev =
+    CALCULATETABLE (
+        VALUES ( fact_arrears[account_id] ),
+        fact_arrears[bucket_order] >= 1,
+        FILTER ( ALL ( dim_date ), dim_date[snapshot_date] = PrevMonth )
+    )
+VAR CurrentNow =
+    CALCULATETABLE (
+        VALUES ( fact_arrears[account_id] ),
+        fact_arrears[bucket_order] = 0,
+        FILTER ( ALL ( dim_date ), dim_date[snapshot_date] = CurMonth )
+    )
+VAR Cured = COUNTROWS ( INTERSECT ( DelinquentPrev, CurrentNow ) )
+RETURN
+    DIVIDE ( Cured, COUNTROWS ( DelinquentPrev ) )
+
+// Roll Rate (Current -> 1-30): share of Current accounts that fall into 1-30 DPD next month.
+Roll Rate Current to 1-30 % =
+VAR CurMonth = MAX ( dim_date[snapshot_date] )
+VAR PrevMonth = EDATE ( CurMonth, -1 )
+VAR CurrentPrev =
+    CALCULATETABLE (
+        VALUES ( fact_arrears[account_id] ),
+        fact_arrears[bucket_order] = 0,
+        FILTER ( ALL ( dim_date ), dim_date[snapshot_date] = PrevMonth )
+    )
+VAR Bucket1Now =
+    CALCULATETABLE (
+        VALUES ( fact_arrears[account_id] ),
+        fact_arrears[bucket_order] = 1,
+        FILTER ( ALL ( dim_date ), dim_date[snapshot_date] = CurMonth )
+    )
+VAR Rolled = COUNTROWS ( INTERSECT ( CurrentPrev, Bucket1Now ) )
+RETURN
+    DIVIDE ( Rolled, COUNTROWS ( CurrentPrev ) )
+
+// Roll Rate (61-90 -> 90+): the key early-warning indicator for default inflow.
+Roll Rate 61-90 to Default % =
+VAR CurMonth = MAX ( dim_date[snapshot_date] )
+VAR PrevMonth = EDATE ( CurMonth, -1 )
+VAR Bucket3Prev =
+    CALCULATETABLE (
+        VALUES ( fact_arrears[account_id] ),
+        fact_arrears[bucket_order] = 3,
+        FILTER ( ALL ( dim_date ), dim_date[snapshot_date] = PrevMonth )
+    )
+VAR DefaultNow =
+    CALCULATETABLE (
+        VALUES ( fact_arrears[account_id] ),
+        fact_arrears[bucket_order] = 4,
+        FILTER ( ALL ( dim_date ), dim_date[snapshot_date] = CurMonth )
+    )
+VAR Rolled = COUNTROWS ( INTERSECT ( Bucket3Prev, DefaultNow ) )
+RETURN
+    DIVIDE ( Rolled, COUNTROWS ( Bucket3Prev ) )
+
+
+// ----- Trend helper ---------------------------------------------------
+
+Arrears Rate % MoM =
+VAR CurMonth = MAX ( dim_date[snapshot_date] )
+VAR PrevMonth = EDATE ( CurMonth, -1 )
+VAR PrevRate =
+    CALCULATE ( [Arrears Rate %],
+        FILTER ( ALL ( dim_date ), dim_date[snapshot_date] = PrevMonth ) )
+RETURN
+    [Arrears Rate %] - PrevRate
