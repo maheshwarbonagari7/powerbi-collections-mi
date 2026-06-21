@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+# Power BI temp / local files
+*.pbix.tmp
+.DS_Store
